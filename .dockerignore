@@ -1,0 +1,8 @@
+**
+!run.py
+!hleig_private/
+!hleig_private/**
+!deploy/
+!deploy/Dockerfile
+**/__pycache__
+**/*.pyc

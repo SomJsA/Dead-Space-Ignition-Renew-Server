@@ -1,0 +1,74 @@
+name: hleig-private-server
+
+services:
+  stats:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command:
+      - --host
+      - 0.0.0.0
+      - --allow-non-loopback
+      - --db
+      - /var/lib/hleig/leaderboard.sqlite3
+      - --token-file
+      - /run/secrets/api_token
+    secrets:
+      - api_token
+    volumes:
+      - stats-data:/var/lib/hleig
+    networks:
+      - backend
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8787/healthz', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 5s
+  edge:
+    image: caddy:2.11-alpine
+    environment:
+      HLEIG_PUBLIC_HOST: "${HLEIG_PUBLIC_HOST:?Set HLEIG_PUBLIC_HOST in .env}"
+      HLEIG_TLS_NAME: "${HLEIG_TLS_NAME:-${HLEIG_PUBLIC_HOST}}"
+      HLEIG_ACME_DIRECTORY: "${HLEIG_ACME_DIRECTORY:-https://acme-v02.api.letsencrypt.org/directory}"
+    ports:
+      - "${HLEIG_HTTP_PORT:-80}:80"
+      - "${HLEIG_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - frontend
+      - backend
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      stats:
+        condition: service_healthy
+    restart: unless-stopped
+
+secrets:
+  api_token:
+    file: ./secrets/api-token
+
+networks:
+  frontend:
+  backend:
+    internal: true
+
+volumes:
+  stats-data:
+  caddy-data:
+  caddy-config:

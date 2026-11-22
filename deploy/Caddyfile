@@ -1,0 +1,36 @@
+{
+	admin off
+	default_sni {$HLEIG_TLS_NAME}
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 15s
+			write 30s
+			idle 30s
+		}
+	}
+}
+
+{$HLEIG_PUBLIC_HOST} {
+	tls {
+		issuer acme {$HLEIG_ACME_DIRECTORY:https://acme-v02.api.letsencrypt.org/directory} {
+			profile shortlived
+		}
+	}
+	request_body {
+		max_size 262144
+	}
+	@api path /healthz /v1/* /v2/xam/*
+	handle @api {
+		reverse_proxy stats:8787 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 10s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
