@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import math
 import re
 import sqlite3
@@ -247,6 +249,7 @@ class LeaderboardStore:
     """
 
     persistence_backend = "sqlite"
+    _read_table = "stat_values"
 
     def __init__(
         self,
@@ -267,6 +270,19 @@ class LeaderboardStore:
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
+
+    @contextmanager
+    def _stats_session(self, transaction: str):
+        connection = self._connect()
+        try:
+            connection.execute(f"BEGIN {transaction}")
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def initialize(self) -> None:
         with self._init_lock:
@@ -336,9 +352,7 @@ class LeaderboardStore:
         submitted_utc = utc_now()
         accepted_columns = 0
         improved_columns = 0
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._stats_session("IMMEDIATE") as connection:
             for view in views:
                 view_id = view.get("view_id")
                 if isinstance(view_id, bool) or not isinstance(view_id, int):
@@ -415,12 +429,6 @@ class LeaderboardStore:
                         ),
                     )
                     improved_columns += 1
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
         return {
             "status": "accepted",
@@ -452,9 +460,7 @@ class LeaderboardStore:
 
         normalized_xuids = {normalize_xuid(xuid) for xuid in (xuids or [])}
         response_views: list[dict[str, Any]] = []
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN DEFERRED")
+        with self._stats_session("DEFERRED") as connection:
             for spec in specs:
                 view_id = spec.get("view_id")
                 columns = spec.get("columns")
@@ -497,7 +503,7 @@ class LeaderboardStore:
                     f"""
                     SELECT board_key, column_id, xuid, gamertag, value_type, value_real,
                            value_bits, submitted_utc
-                    FROM stat_values
+                    FROM {self._read_table}
                     WHERE title_id = ? AND view_id = ? AND column_id IN ({placeholders})
                     ORDER BY xuid ASC, submitted_utc ASC, column_id ASC
                     """,
@@ -568,12 +574,6 @@ class LeaderboardStore:
                         "rows": snapshot_rows,
                     }
                 )
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
         return {
             "title_id": self.title_id,

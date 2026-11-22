@@ -84,16 +84,12 @@ class DeviceLeaderboardTest(unittest.TestCase):
 
     def test_five_devices_across_platforms_and_unbind(self):
         def bind(device):
-            try:
-                return self.post("bind", self.CODE, device, "windows" if device % 2 else "android")
-            except HTTPError as error:
-                self.assertEqual(error.code, 409)
-                return json.load(error)["error"]
+            return self.post("bind", self.CODE, device, "windows" if device % 2 else "android")
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             results = dict(zip(range(1, 7), pool.map(bind, range(1, 7))))
         self.assertEqual(sum(item.get("status") == "bound" for item in results.values()), 5)
-        rejected, = [device for device, item in results.items() if item.get("code") == "device_limit"]
+        rejected, = [device for device, item in results.items() if item.get("status") == "replace_required"]
         removed = next(device for device in results if device != rejected)
         platform = "windows" if removed % 2 else "android"
         self.assertEqual(bind(removed)["device_count"], 5)
@@ -102,6 +98,42 @@ class DeviceLeaderboardTest(unittest.TestCase):
         with self.assertRaises(HTTPError) as error:
             self.post("write-stats", self.score(5), removed, platform)
         self.assertEqual(error.exception.code, 403)
+
+    def test_replacement_warns_and_clears_only_the_least_recent_devices_scores(self):
+        for device in (1, 2, 4, 5):
+            self.post("bind", self.CODE, device)
+        self.post("bind", self.CODE, 3, "android")
+        self.post("write-stats", self.score(1), 1)
+        self.post("write-stats", self.score(2), 2)
+        self.post("write-stats", self.score(3), 3, "android")
+        self.post("write-stats", self.score(9, view=14), 4)
+        warning = self.post("bind", self.CODE, 6)
+        self.assertEqual(warning["status"], "replace_required")
+        self.assertEqual(warning["scores_to_clear"], 1)
+        before = self.post("read-stats", self.SPECS, 2)["views"][0]["rows"]
+        self.assertEqual(before[0]["values"][0]["value"], 1)
+        self.assertEqual(self.post("bind", {**self.CODE, "replacement_ticket":
+            warning["replacement_ticket"]}, 6)["device_count"], 5)
+        after = self.post("read-stats", self.SPECS, 2)["views"][0]["rows"]
+        self.assertEqual(after[0]["values"][0]["value"], 2)
+        self.assertEqual(self.post("read-stats", self.SPECS, 3, "android")["views"][0]
+                         ["rows"][0]["values"][0]["value"], 3)
+        self.assertEqual(self.post("read-stats", {"specs": [{"view_id": 14, "columns": [2]}]}, 4)
+                         ["views"][0]["rows"][0]["values"][0]["value"], 9)
+        with self.assertRaises(HTTPError) as error:
+            self.post("login", {}, 1)
+        self.assertEqual(error.exception.code, 403)
+
+    def test_stale_warning_requires_confirmation_for_the_new_oldest_device(self):
+        for device in range(1, 6):
+            self.post("bind", self.CODE, device)
+        initial = self.post("bind", self.CODE, 6)["replacement_ticket"]
+        self.post("login", {}, 1)
+        refreshed = self.post("bind", {**self.CODE, "replacement_ticket": initial}, 6)
+        self.assertEqual(refreshed["status"], "replace_required")
+        self.assertNotEqual(initial, refreshed["replacement_ticket"])
+        self.assertEqual(self.post("login", {}, 1)["status"], "logged_in")
+        self.assertEqual(self.post("login", {}, 2)["status"], "logged_in")
 
     def test_full_code_and_missing_credentials_rejected(self):
         with self.assertRaises(HTTPError) as error:

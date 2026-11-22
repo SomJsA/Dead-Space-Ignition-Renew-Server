@@ -31,7 +31,7 @@ class PrivateStatsServer(ThreadingHTTPServer):
         self.app = app
         self.token = token
         self.device_boards = device_api.DeviceBoards(
-            app.store.path.with_name(app.store.path.name + ".accounts.sqlite3")
+            app.store.path.with_name(app.store.path.name + ".accounts.sqlite3"), app.store.title_id
         )
         super().__init__(server_address, PrivateStatsHandler)
 
@@ -224,7 +224,6 @@ class PrivateStatsHandler(BaseHTTPRequestHandler):
                 operation = path.removeprefix("/v2/xam/")
                 if path.startswith("/v2/xam/") and operation in device_api.OPERATIONS:
                     result = self.server.device_boards.dispatch(
-                        self.server.app,
                         operation,
                         self.headers.get("X-HLEIG-Platform", ""),
                         self.headers.get("X-HLEIG-Device", ""),
