@@ -50,11 +50,12 @@ def _acquire_identity_lock(identity_path: Path, lock_path: Path) -> int | None:
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 0o600,
             )
-            os.write(
-                descriptor,
-                f"{os.getpid()}:{threading.get_ident()}\n".encode("ascii"),
-            )
-            return descriptor
+        except PermissionError:
+            # Windows may report access denied while the winning worker removes
+            # its lock. The identity is already atomically available at that point.
+            if os.name == "nt" and identity_path.is_file():
+                return None
+            raise
         except FileExistsError:
             if identity_path.exists():
                 return None
@@ -67,6 +68,19 @@ def _acquire_identity_lock(identity_path: Path, lock_path: Path) -> int | None:
             if time.monotonic() >= deadline:
                 raise StoreError("timed out waiting for the local identity lock")
             time.sleep(0.01)
+        else:
+            try:
+                os.write(
+                    descriptor,
+                    f"{os.getpid()}:{threading.get_ident()}\n".encode("ascii"),
+                )
+            except OSError:
+                try:
+                    os.close(descriptor)
+                finally:
+                    _safe_unlink(lock_path)
+                raise
+            return descriptor
 
 
 def load_or_create_local_xuid(path: str | Path) -> str:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER_ROOT))
@@ -67,6 +69,20 @@ class LocalIdentityTests(unittest.TestCase):
             self.assertEqual(list(path.parent.glob("*.lock")), [])
             self.assertEqual(list(path.parent.glob("*.tmp")), [])
             self.assertEqual(list(path.parent.glob(".*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows identity lock deletion")
+    def test_published_identity_survives_access_denied_on_lock_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "identity.json"
+            expected = "F000000000000001"
+
+            def publish_then_deny(*args):
+                path.write_text(json.dumps({"schema_version": 1, "kind": "local-synthetic-xuid",
+                                            "xuid": expected}), encoding="utf-8")
+                raise PermissionError(13, "Access denied")
+
+            with patch("hleig_private.identity.os.open", side_effect=publish_then_deny):
+                self.assertEqual(load_or_create_local_xuid(path), expected)
 
 
 if __name__ == "__main__":

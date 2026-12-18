@@ -181,6 +181,12 @@ class PrivateServerIntegrationTests(unittest.TestCase):
         self.assertFalse(body["xbox_live_auth"])
         self.assertEqual(body["title_id"], "58410A7B")
         self.assertEqual(body["xam"]["write_request_size"], 24)
+        self.assertEqual(body["rooms"], {
+            "enabled": True,
+            "modes": ["hardware-crack", "system-override", "trace-route"],
+            "frame_media_types": ["application/vnd.hleig.room-frame-v1",
+                                  "application/vnd.hleig.room-frame-v2"],
+        })
 
         status, health = self.request("GET", "/healthz")
         self.assertEqual(status, 200)
@@ -646,7 +652,10 @@ class PrivateServerIntegrationTests(unittest.TestCase):
             + f"Content-Length: {MAX_REQUEST_BYTES + 1}\r\n\r\n".encode("ascii")
             + followup
         )
-        self.assertIn(b"413 Request Entity Too Large", too_large)
+        status_line, _, response = too_large.split(b"\r\n", 2)
+        self.assertEqual(status_line.split(maxsplit=2)[1], b"413")
+        _, _, body = response.partition(b"\r\n\r\n")
+        self.assertEqual(json.loads(body)["error"]["code"], "payload_too_large")
         self.assertIn(b"Connection: close", too_large)
         self.assertNotIn(b"200 OK", too_large)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import struct
 import sys
 import traceback
 from http import HTTPStatus
@@ -13,9 +14,54 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .app import ApiError, PrivateStatsApplication
 from .db import StoreError
-from . import device_api
+from . import device_api, rooms
 
 MAX_REQUEST_BYTES = 256 * 1024
+ROOM_FRAME_MEDIA_TYPE = "application/vnd.hleig.room-frame-v1"
+ROOM_CONTROL_MEDIA_TYPE = "application/vnd.hleig.room-frame-v2"
+ROOM_PHASES = ("waiting", "loading", "running", "pausing", "paused", "resuming",
+               "finishing", "ended", "closed")
+
+
+def _room_frame_response(result: dict[str, Any], controls: bool = False) -> bytes:
+    frames = result.get("inputs", [])
+    draft = result.get("trace", {}).get("draft", [])
+    latency = result.get("latency", {})
+    probes, receipts = latency.get("to_echo", []), latency.get("echoed", [])
+    packet = bytearray(struct.pack(">4sIBBBBBB", b"HLF2" if controls else b"HLF1", result["round"], result["slot"],
+                                   ROOM_PHASES.index(result["phase"]), len(frames), len(draft),
+                                   len(probes), len(receipts)))
+    for frame in frames:
+        packet.extend(struct.pack(">I12s12s", frame["frame"], bytes.fromhex(frame["p1"]),
+                                  bytes.fromhex(frame["p2"])))
+    for frame in draft:
+        packet.extend(struct.pack(">IB", frame["frame"], frame["bits"]))
+    for nonce in (*probes, *receipts):
+        packet.extend(bytes.fromhex(nonce))
+    if controls:
+        control = result["control"]
+        if control:
+            applied = sum(1 << (slot - 1) for slot in control["applied"])
+            if control.get("recovering"):
+                applied |= 4
+            action = 1 if control["action"] == "pause" else 2
+            packet.extend(struct.pack(">IIBBH", control["sequence"], control["frame"], action,
+                                      applied, control["remaining_ms"]))
+        else:
+            packet.extend(bytes(12))
+    return bytes(packet)
+
+
+def room_frame_body(operation, accept, result):
+    frames = {"inputs", "loaded", "finish"}
+    controls = {"state", "pause", "resume", "control-applied"}
+    if not ((accept == ROOM_FRAME_MEDIA_TYPE and operation in frames) or
+            (accept == ROOM_CONTROL_MEDIA_TYPE and operation in frames | controls)):
+        return None
+    packet = _room_frame_response(result, controls=accept == ROOM_CONTROL_MEDIA_TYPE)
+    if operation == "finish":
+        packet += bytes((int((result["end"] or {}).get("reason") == "finished"),))
+    return packet
 
 
 class PrivateStatsServer(ThreadingHTTPServer):
@@ -33,12 +79,20 @@ class PrivateStatsServer(ThreadingHTTPServer):
         self.device_boards = device_api.DeviceBoards(
             app.store.path.with_name(app.store.path.name + ".accounts.sqlite3"), app.store.title_id
         )
+        self.rooms = rooms.Rooms(self.device_boards)
         super().__init__(server_address, PrivateStatsHandler)
 
 
 class PrivateStatsHandler(BaseHTTPRequestHandler):
     server: PrivateStatsServer
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError):
+            return
 
     def log_message(self, format_string: str, *args: Any) -> None:
         sys.stderr.write(
@@ -57,8 +111,11 @@ class PrivateStatsHandler(BaseHTTPRequestHandler):
         if close_connection:
             self.close_connection = True
         encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        self._send_body(status, "application/json; charset=utf-8", encoded, close_connection)
+
+    def _send_body(self, status: int, media_type: str, encoded: bytes, close_connection: bool = False) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", media_type)
         self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -175,7 +232,13 @@ class PrivateStatsHandler(BaseHTTPRequestHandler):
 
         try:
             if method == "GET" and path == "/v1/info":
-                self._send_json(HTTPStatus.OK, self.server.app.info())
+                info = self.server.app.info()
+                info["rooms"] = {
+                    "enabled": True,
+                    "modes": sorted(rooms.MODES),
+                    "frame_media_types": [ROOM_FRAME_MEDIA_TYPE, ROOM_CONTROL_MEDIA_TYPE],
+                }
+                self._send_json(HTTPStatus.OK, info)
                 return
 
             if method == "GET" and path == "/v1/leaderboard":
@@ -221,6 +284,19 @@ class PrivateStatsHandler(BaseHTTPRequestHandler):
 
             if method == "POST":
                 payload = self._read_json()
+                room_operation = path.removeprefix("/v1/rooms/")
+                if path.startswith("/v1/rooms/") and room_operation in rooms.OPERATIONS:
+                    result = self.server.rooms.dispatch(
+                        room_operation, self.headers.get("X-HLEIG-Platform", ""),
+                        self.headers.get("X-HLEIG-Device", ""), payload,
+                    )
+                    accept = self.headers.get("Accept")
+                    packet = room_frame_body(room_operation, accept, result)
+                    if packet is not None:
+                        self._send_body(HTTPStatus.OK, accept, packet)
+                    else:
+                        self._send_json(HTTPStatus.OK, result)
+                    return
                 operation = path.removeprefix("/v2/xam/")
                 if path.startswith("/v2/xam/") and operation in device_api.OPERATIONS:
                     result = self.server.device_boards.dispatch(

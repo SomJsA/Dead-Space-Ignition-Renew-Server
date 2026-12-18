@@ -115,6 +115,52 @@ class DeviceBoards:
                 self._store = store
             return self._store
 
+    def require_active_device(self, platform: str, key: str) -> str:
+        """Return the internal binding identity without creating or refreshing a binding."""
+        if platform not in VIEW_OFFSETS:
+            raise ApiError(400, "invalid_platform", "platform must be windows or android")
+        device = _key_hash("device", key)
+        with closing(self._configured_store()._connect()) as db:
+            row = db.execute(
+                """SELECT score_xuid FROM lb_device_bindings
+                   WHERE device_hash = ? AND platform = ? AND active = 1""",
+                (device, platform),
+            ).fetchone()
+        if row is None:
+            raise ApiError(403, "device_unbound", "bind this device to an existing code first")
+        return row[0]
+
+    def peer_ranking_accounts(self, bindings):
+        """Resolve two active and distinct accounts from private binding identities."""
+        if len(bindings) != 2 or not all(bindings) or bindings[0] == bindings[1]:
+            return None
+        with closing(self._configured_store()._connect()) as db:
+            rows = dict(db.execute(
+                "SELECT score_xuid, code_hash FROM lb_device_bindings WHERE active=1 AND score_xuid IN (?, ?)",
+                bindings,
+            ))
+        if len(rows) != 2 or len(set(rows.values())) != 2:
+            return None
+        return tuple(rows[binding] for binding in bindings)
+
+    def save_peer_rank_result(self, room_id, round_number, mode, level, compatibility, accounts, report):
+        frame, winner, digest = report
+        with closing(self._configured_store()._connect()) as db, db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS peer_rank_matches (
+                    room_id TEXT, round INTEGER, mode TEXT NOT NULL, level INTEGER NOT NULL,
+                    compatibility TEXT NOT NULL, host_account TEXT NOT NULL, guest_account TEXT NOT NULL,
+                    frame INTEGER NOT NULL, winner INTEGER NOT NULL, state_digest TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending_review', submitted_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (room_id, round))"""
+            )
+            db.execute(
+                """INSERT OR IGNORE INTO peer_rank_matches
+                   (room_id, round, mode, level, compatibility, host_account, guest_account, frame, winner, state_digest)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (room_id, round_number, mode, level, compatibility, *accounts, frame, winner, digest),
+            )
+
     @staticmethod
     def _allocate_id(db, seed: str, prefix: str, exclude: str = "") -> str:
         query = ("SELECT 1 FROM lb_accounts WHERE windows_xuid = ? OR android_xuid = ?"

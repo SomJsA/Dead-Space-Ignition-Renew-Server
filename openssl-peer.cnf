@@ -1,0 +1,10 @@
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_settings
+
+[ssl_settings]
+system_default = peer_transport
+
+[peer_transport]
+Groups = X25519:P-256
